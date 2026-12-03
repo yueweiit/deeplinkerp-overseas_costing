@@ -103,6 +103,24 @@ def test_summary_counts_base_population_and_scopes_warnings_to_selected_review_s
     assert history["review_counts"] == {"pending": 2, "confirmed": 1, "estimated": 0, "evidence_missing": 1}
 
 
+def test_returned_batch_is_counted_in_summary_and_visible_with_its_other_issues(monkeypatch):
+    returned = batch_context("RETURNED", dirty=True)
+    resubmitted = batch_context("RESUBMITTED")
+    database = install_rows(monkeypatch, [returned, resubmitted])
+    database.tables["Overseas Cost Review Round"] = [
+        {"name": "R-1", "batch": "RETURNED", "version": "V-RETURNED", "round_no": 1, "status": "Returned"},
+        {"name": "R-2", "batch": "RESUBMITTED", "version": "V-RESUBMITTED", "round_no": 1, "status": "Resubmitted"},
+    ]
+
+    pending = workbench_service.get_workbench_batches({"issue": "remediation"})
+    assert [row["name"] for row in pending["items"]] == ["RETURNED"]
+    assert pending["items"][0]["primary_action"] == "review_remediation"
+    for task in ("pending", "cost", "erp"):
+        counts = workbench_service.get_workbench_summary(task=task)["counts"]
+        assert counts["remediation"] == 1
+        assert counts["calculation"] == 1
+
+
 @pytest.mark.parametrize("batch_count", [1, 30, 401])
 def test_readiness_queries_are_bounded_by_chunks_and_only_authorized_batch_ids(monkeypatch, batch_count):
     allowed = [f"B-{index}" for index in range(batch_count)]

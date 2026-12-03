@@ -39,7 +39,6 @@ function makeView(task='cost') {{
  v.formatMoney=x=>String(x);v.formatDateTimeMinute=x=>String(x||'');
  v.hasText=x=>String(x??'').trim().length>0;v.isPositive=x=>Number(x)>0;
  v.businessTypeLabel=x=>x;v.businessTypeOptions=[];v.selectOptions={{business_type:[]}};
- v.exceptionCounts={{}};v.reviewCounts={{pending:2,confirmed:1,estimated:1,evidence_missing:2}};
  return v;
 }}
 (async()=>{{{script}}})().catch(e=>{{console.error(e);process.exit(1)}});
@@ -303,14 +302,41 @@ v.renderWorkbench=()=>renders.push(v.batches[0]?.name);
 v.call=(method,args)=>new Promise((resolve,reject)=>calls.push({method,args,resolve,reject}));
 v.renderWorkbenchError=e=>renders.push('error');
 const first=v.loadBatches();v.viewState.task='cost';const second=v.loadBatches();
-calls[2].resolve({ok:true,items:[{name:'READY'}],total:1,page:1});
-calls[3].resolve({ok:true,counts:{},review_counts:{pending:1}});await second;
-calls[0].reject(new Error('old request failed'));calls[1].resolve({counts:{purchase:99}});await first;
-console.log(JSON.stringify({renders,items:v.batches,summaryTask:calls[3].args.task}));
+const lists=calls.filter(call=>call.method.endsWith('get_batches'));
+calls.filter(call=>call.method.endsWith('get_summary')).forEach(call=>call.reject(new Error('summary failed')));
+lists[1].resolve({ok:true,items:[{name:'READY'}],total:1,page:1});await second;
+lists[0].reject(new Error('old request failed'));await first;
+console.log(JSON.stringify({renders,items:v.batches,task:lists[1].args.task}));
 """)
     assert result['renders']==['READY']
     assert result['items']==[{'name':'READY'}]
-    assert result['summaryTask']=='cost'
+    assert result['task']=='cost'
+
+
+def test_failed_new_query_clears_previous_batch_count_and_keeps_retry():
+    result = run_js("""
+const v=makeView('pending');
+v.resetBatchResultPreview=()=>{};v.normalizeErrorMessage=e=>e.message;
+const scope=Function('return class {'+fs.readFileSync(%s,'utf8')+fs.readFileSync(%s,'utf8'))();
+v.getExportCurrentBatches=scope.prototype.getExportCurrentBatches;
+v.getSelectableBatches=scope.prototype.getSelectableBatches;
+v.normalizeTransportMode=()=>'';v.hasActiveFilters=()=>false;
+v.batches=[{name:'old-1'},{name:'old-2'}];v.visibleBatches=v.batches.slice();v.workbenchTotal=2;
+v.$root.find('.ocw-result-copy').html('共 2 个批次');
+const methods=[];
+global.frappe={msgprint:()=>{}};
+v.call=async method=>{methods.push(method);throw new Error('network failure')};
+await v.loadBatches();
+const scopeAfterFailure=v.getExportCurrentBatches().batches;
+await v.exportCurrentResult();
+console.log(JSON.stringify({count:v.html['.ocw-result-copy'],body:v.html["[data-area='batch-list']"],
+ total:v.workbenchTotal, rows:v.batches, exportable:scopeAfterFailure,methods}));
+""" % (json.dumps(str(PARTS / '90-audit-logs.js')), json.dumps(str(PARTS / '110-helpers.js'))))
+    assert result['count'] == ''
+    assert 'reload-batches' in result['body']
+    assert result['total'] == 0
+    assert result['rows'] == result['exportable'] == []
+    assert result['methods'] == ['overseas_costing.api.workbench.get_batches']
 
 
 def test_review_filter_change_clears_warning_and_restarts_page():
@@ -392,7 +418,7 @@ const oldList=v.loadBatches();
 global.window={location:{href:'/desk/x?task=cost&review_status=confirmed&screen=detail&batch=DETAIL&tab=overview&page=3',pathname:'/desk/x'}};
 await v.handleWorkbenchPopState();v.detailState.dirty=true;
 calls[0].resolve({ok:true,items:[{name:'PENDING-1'}],total:1,page:1});
-calls[1].resolve({counts:{}});await oldList;
+await oldList;
 console.log(JSON.stringify({renders,dirty:v.detailState.dirty,page:v.viewState.page,
  detailCalls:calls.filter(c=>c.method.includes('get_batch_detail')).length}));
 """)
@@ -419,7 +445,7 @@ console.log(JSON.stringify({{url,parsed:OverseasCostWorkbenchState.parseWorkbenc
     assert result['page'] == 3
 
 
-def test_successful_list_recalculation_refreshes_authoritative_groups_and_cards():
+def test_successful_list_recalculation_refreshes_batch_membership_and_total():
     result=run_js("""
 global.frappe={show_alert:()=>{}};
 const v=makeView('pending'), calls=[];
@@ -434,16 +460,14 @@ v.call=async(method)=>{calls.push(method);
  if(method.endsWith('acquire')) return {ok:true,edit_token:'TOKEN',modified:'BEFORE'};
  if(method.endsWith('recalculate_batch')) return {ok:true,saved:true,summary_snapshot:{total_cost_rmb:130}};
  if(method.endsWith('get_batches')) return {ok:true,items:[],total:0,page:1};
- if(method.endsWith('get_summary')) return {counts:{calculation:0},review_counts:{pending:1}};
  return {ok:true};};
 await v.recalculate('B');
-console.log(JSON.stringify({calls,rows:v.batches,counts:v.exceptionCounts,review:v.reviewCounts}));
+console.log(JSON.stringify({calls,rows:v.batches,total:v.workbenchTotal}));
 """)
     assert 'overseas_costing.api.workbench.get_batches' in result['calls']
-    assert 'overseas_costing.api.workbench.get_summary' in result['calls']
+    assert 'overseas_costing.api.workbench.get_summary' not in result['calls']
     assert result['rows'] == []
-    assert result['counts']['calculation'] == 0
-    assert result['review']['pending'] == 1
+    assert result['total'] == 0
     assert result['calls'][-1] == 'overseas_costing.api.edit_session.release'
 
 

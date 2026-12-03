@@ -8,6 +8,7 @@ except ImportError:
 
 from datetime import datetime, timedelta, timezone
 
+from .documents import can_retry_scan
 from .matching import match_source, confirm_candidate, refresh_candidate_snapshots
 from .model import digest, dumps, parse_source
 
@@ -62,7 +63,9 @@ def run_step(store, archive, job_id, *, logistics_codes, now=None, apply_source=
                     values = {'id': iid, 'job_id': job_id, 'source_id': sid, 'status': 'pending', 'data': dumps({'raw': raw, 'round': job['round'], 'attempts': 0})}
                     if job['mode'] == 'reconcile':
                         existing = store.get('source', sid)
-                        if existing and existing.get('archive_revision') == raw.get('archive_revision'):
+                        retry_scan = (existing and existing.get('kind') == 'logistics'
+                                      and any(can_retry_scan(doc) for doc in existing.get('documents') or []))
+                        if existing and existing.get('archive_revision') == raw.get('archive_revision') and not retry_scan:
                             job['unchanged_count'] = job.get('unchanged_count', 0) + 1
                         else:
                             values['data'] = dumps({'raw': raw, 'inventory_only': True, 'round': job['round'], 'attempts': 0})
@@ -212,6 +215,7 @@ def start_reparse_job(store, source_ids, *, actor):
                    'business_id':source['approval_no'], 'status':source['status'], 'result':source.get('approval_result'),
                    'deleted_at':source.get('deleted_at'), 'updated_at':source['source_updated_at'],
                    'raw_payload':source['raw'], 'attachments':source['attachments'], 'archive_revision':source.get('archive_revision')}
+            raw.update(source.get('archive_approval_times') or {})
             store.insert('job_item', {'id':digest(key,sid), 'job_id':key, 'source_id':sid, 'status':'pending', 'data':dumps({'raw':raw,'round':0,'attempts':0})})
             store.insert('manifest', {'id':digest(key,sid,0), 'job_id':key, 'source_id':sid, 'round_no':0, 'data':dumps({'raw':raw})})
         store.put('state', {'id':'latest_job', 'updated_at':now, 'data':dumps({'job_id':key})})

@@ -704,10 +704,10 @@ def get_workbench_summary(filters: dict | None = None, task: str = "pending") ->
     # Cards summarize the base population, not the currently selected card.
     base_filters = {key: value for key, value in filters.items() if key not in {"issue", "review_status", "review_warning"}}
     rows = _classified_batches(base_filters)
-    counts = {"purchase": 0, "logistics": 0, "calculation": 0, "erp_failed": 0}
+    counts = dict.fromkeys(ISSUE_ORDER, 0)
     for row in filter_batches_for_task(rows, "pending"):
         for code in row["issue_codes"]:
-            counts[code] += 1
+            counts[code] = counts.get(code, 0) + 1
     if task == "erp":
         counts["erp_failed"] = sum("erp_failed" in row["issue_codes"] for row in filter_batches_for_task(rows, "erp"))
     review_rows = filter_batches_for_task(rows, "cost", filters.get("review_status") or "pending")

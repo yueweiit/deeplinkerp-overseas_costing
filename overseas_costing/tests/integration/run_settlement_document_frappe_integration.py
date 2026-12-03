@@ -17,6 +17,8 @@ from overseas_costing.tests.integration.run_settlement_frappe_integration import
 
 def main():
     connect()
+    # Exercise whole-expense bindings in this process. The freight integration suite covers line claims.
+    frappe.conf.overseas_costing_freight_lines_enabled = 0
     from frappe.utils.file_manager import save_file
     from overseas_costing.services.logistics_settlement import runtime
     from overseas_costing.services.logistics_settlement.schema import install
@@ -54,15 +56,23 @@ def main():
             fields[-1]['value'][0]['rowValue'] += [{'name':key,'value':value} for key,value in source_physical[corp].items()]
         return {'corp_id': corp, 'process_instance_id': corp + '-' + kind, 'process_code': kind,
                 'updated_at': '2026-09-09T' + hour + ':00:00+00:00', 'status': 'COMPLETED', 'result': 'agree',
-                'raw_payload': {'formComponentValues': fields}, 'settlement_documents': documents or [],
+                'raw_payload': {'createTime': '2026-09-09 00:00:00', 'formComponentValues': fields},
+                'settlement_documents': documents or [],
                 'attachments': [d['manifest'] for d in documents or []]}
 
     def ingest(raw):
         return db.ingest(parse_source(raw, logistics_codes={'logistics'}))
 
-    def fixture(tag, amount='0', currency='RMB', fx_rmb_to_mxn=2.5, fx_usd_to_rmb=None, **physical):
+    def fixture(tag, amount='0', currency='RMB', fx_rmb_to_mxn=2.5, fx_usd_to_rmb=7, **physical):
         corp = 'LOCAL-DOC-' + run + '-' + tag
-        batch = ledger.create('batch', {'batch_no': corp, 'status': 'Draft', 'transport_mode': 'SEA', 'confirm_status': 'Pending', 'source_corp_id': corp})
+        raw_logistics = raw_source(corp, 'logistics')
+        batch = ledger.create('batch', {
+            'batch_no': corp, 'status': 'Draft', 'transport_mode': 'SEA', 'confirm_status': 'Pending',
+            'source_corp_id': corp, 'source_type': 'oa_logistics',
+            'source_instance_id': raw_logistics['process_instance_id'],
+            'source_approval_status': raw_logistics['status'],
+            'source_created_at': raw_logistics['raw_payload']['createTime'],
+        })
         version = ledger.create('version', {'batch': batch['name'], 'version_code': 'LOCAL-INITIAL', 'status': 'Active',
                                           'is_current': 1, 'fx_rmb_to_mxn': fx_rmb_to_mxn, 'fx_usd_to_rmb': fx_usd_to_rmb})
         ledger.put('batch', batch['name'], {'current_version': version['name']})
@@ -74,7 +84,7 @@ def main():
         if physical:
             source_physical[corp] = {'装箱数量':physical.get('actual_shipped_qty',2),
                                      '毛重':physical.get('gross_weight_kg',1)}
-        logistics = ingest(raw_source(corp, 'logistics'))
+        logistics = ingest(raw_logistics)
         expense = ingest(raw_source(corp, 'expense', amount=amount, currency=currency))
         candidate = match_source(db, expense['id'])[0]
         binding = confirm_candidate(db, candidate['id'], candidate['revision'], 'local-document-test')
@@ -153,6 +163,10 @@ def main():
     assert not runtime.calculation_blockers(batch['name'], version['name'])
     acknowledged_row = ledger.get('item', item['name'])
     assert recalculate_batch(batch['name'])['ok'] is True
+    fx_snapshot = json.loads(ledger.get('version', version['name'])['extra_json'])['costing_fx_snapshot']
+    assert fx_snapshot['calculation_date'] == '2026-09-09'
+    assert fx_snapshot['date_source'] == 'oa_logistics_started_at'
+    assert fx_snapshot['date_source_ref'] == batch['source_instance_id']
     calculated_row = ledger.get('item', item['name'])
     retry = replay(source,batch)
     assert retry['changed'] is False and not retry['blocking'], {'retry': retry,
@@ -221,7 +235,7 @@ def main():
         acknowledge(binding, current_item['name'])
         raise AssertionError('Retired physical evidence cannot be acknowledged as current')
     except ValueError as exc:
-        assert '尚无可采用' in str(exc)
+        assert str(exc) == frappe._('采购支出尚无可采用的装箱资料，不能将旧重量确认为当前来源')
     runtime.apply_source(retired_source['id'])
     assert len(ledger.rows('version', batch=batch['name'])) == 2
     assert db.get('binding',binding['id'])['application_status'] == 'applied_pending'

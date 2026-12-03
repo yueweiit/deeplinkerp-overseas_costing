@@ -1,6 +1,7 @@
 import pytest
 import json
 import sqlite3
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from overseas_costing.tests.test_settlement_writer import setup
@@ -18,6 +19,47 @@ def attach_runtime(monkeypatch, s, ledger):
     monkeypatch.setattr(runtime.Store, 'frappe', lambda: s)
     monkeypatch.setattr(runtime, 'FrappeLedger', lambda: ledger)
     monkeypatch.setattr(runtime, 'archive', lambda: pytest.fail('normal page query contacted upstream'))
+
+
+@pytest.mark.parametrize(('status', 'archive_times', 'created', 'finished'), [
+    ('COMPLETED', {'create_time': datetime(2026, 11, 27, 15, 7, tzinfo=timezone.utc),
+                   'finish_time': '2026-11-27T15:16:00Z'}, '2026-11-27 23:07:00', '2026-11-27 23:16:00'),
+    ('RUNNING', {'create_time': '2026-11-24T15:17:00+08:00', 'finish_time': None}, '2026-11-24 15:17:00', ''),
+    ('COMPLETED', {'create_time': int(datetime(2026, 11, 27, 15, 7, tzinfo=timezone.utc).timestamp() * 1000),
+                   'finish_time': '2026-11-27 23:16:00'}, '2026-11-27 23:07:00', '2026-11-27 23:16:00'),
+    ('COMPLETED', {}, '2026-11-28 07:07:00', '2026-11-28 07:16:00'),
+])
+@pytest.mark.parametrize('reparse', [False, True], ids=['incremental', 'local-reparse'])
+def test_new_batch_uses_archive_approval_times_and_keeps_original_source(
+    store, monkeypatch, status, archive_times, created, finished, reparse,
+):
+    from overseas_costing.services.logistics_settlement.jobs import run_step, start_reparse_job
+
+    ledger = Ledger(store)
+    attach_runtime(monkeypatch, store, ledger)
+    monkeypatch.setattr(runtime, 'frappe', SimpleNamespace(conf={}))
+    row = source('approval', 'logistics')
+    row['status'] = status
+    row['raw_payload'].update(createTime='2026-11-28 07:07:00', finishTime='2026-11-28 07:16:00')
+    legacy = parse_source(row, logistics_codes={'logistics'})
+    saved = ingest(store, {**row, **archive_times})
+    for key in ('fingerprint', 'match_hash', 'cost_hash', 'packing_hash'):
+        assert saved[key] == legacy[key]
+    if reparse:
+        job = start_reparse_job(store, [saved['id']], actor='tester')
+        for _ in range(3):
+            job = run_step(store, None, job['id'], logistics_codes={'logistics'}, apply_source=runtime.apply_source)
+        assert job['status'] == 'completed'
+    else:
+        runtime.ensure_batch(store, store.get('source', saved['id']))
+
+    batch, = ledger.rows('batch')
+    assert (batch['source_created_at'], batch['source_finished_at']) == (created, finished)
+    assert batch['source_approval_status'] == status
+    assert store.get('source', saved['id'])['raw'] == row['raw_payload']
+    ledger.put('batch', batch['name'], {'source_created_at': '2026-11-01 16:00:00'})
+    assert runtime.ensure_batch(store, saved) == batch['name']
+    assert ledger.get('batch', batch['name'])['source_created_at'] == '2026-11-01 16:00:00'
 
 
 def waybill_runtime_context(comment='DHL 3080665836\nETA 2026-9-18已签收'):

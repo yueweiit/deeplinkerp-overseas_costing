@@ -306,4 +306,13 @@ def parse_source(row, *, logistics_codes):
     normalized['cost_hash'] = digest(approved, invalid, normalized['title'], approval_no, scalar_fields, stable_lines(fees), stable_lines(goods), fee_issues, billing, attachments, normalized['goods_complete'], PARSER_VERSION)
     normalized['packing_hash'] = digest(payload.get('operationRecords'), payload.get('comments'), attachments)
     normalized['fingerprint'] = digest(kind, status, result, invalid, payload, attachments, normalized['documents'], normalized['title'], approval_no, process, PARSER_VERSION)
+    if kind == 'logistics':
+        archive_times = {}
+        if row.get('create_time'):
+            archive_times['create_time'] = str(row['create_time'])
+        # A NULL archive finish means unfinished, even if the raw payload has a value.
+        if 'finish_time' in row:
+            archive_times['finish_time'] = str(row['finish_time']) if row['finish_time'] is not None else None
+        if archive_times:
+            normalized['archive_approval_times'] = archive_times
     return normalized

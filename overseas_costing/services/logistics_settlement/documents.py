@@ -4,6 +4,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 import csv
 import re
+import shutil
 import tempfile
 
 from .model import PARSER_VERSION, digest, dumps, norm, number, pick
@@ -87,8 +88,14 @@ def parse_document(content, file_name):
             'issues': [] if tables or freight_tables else ['未识别出可核对的明细表']}
 
 
-def enrich_raw(store, raw, *, reader, cache_file=None):
+def can_retry_scan(document):
+    tool = document.get('missing_ocr_tool')
+    return bool(tool and shutil.which(tool))
+
+
+def enrich_raw(store, raw, *, reader, cache_file=None, defer_missing_ocr=False):
     row = deepcopy(raw)
+    from overseas_costing.services.attachment_parse_service import OcrToolUnavailable
     from .freight_lines import financial_candidate
     from .model import components,fields_of
     financial=row.get('financial_scope') is True or financial_candidate(row,fields_of(components(row.get('raw_payload') or {})))
@@ -99,23 +106,34 @@ def enrich_raw(store, raw, *, reader, cache_file=None):
         identity_values=(row.get('corp_id'), row.get('process_instance_id'), manifest.get('file_id'),
                           manifest.get('sha256'), manifest.get('bucket'), manifest.get('object_key'), PARSER_VERSION)
         identity = digest(*(identity_values+('shipment-freight-1',) if financial else identity_values))
-        cached = store.get('document', identity)
-        if not cached:
-            if manifest.get('archive_status') != 'archived':
+        previous = store.get('document', identity)
+        cached = previous
+        archived = manifest.get('archive_status') == 'archived'
+        scan_pending = previous and previous.get('missing_ocr_tool')
+        if not previous or (archived and scan_pending and (not defer_missing_ocr or can_retry_scan(previous))):
+            if not archived:
                 parsed = {'status': 'pending', 'tables': [], 'issues': ['上游附件尚未归档：' + str(manifest.get('last_error') or manifest.get('archive_status'))]}
             else:
                 # Archive integrity/download errors propagate into the durable per-item retry list.
                 content = reader(manifest)
-                parsed = parse_document(content, str(manifest.get('file_name') or 'attachment'))
-                if cache_file:
+                try:
+                    parsed = parse_document(content, str(manifest.get('file_name') or 'attachment'))
+                except OcrToolUnavailable as exc:
+                    if not defer_missing_ocr:
+                        raise
+                    parsed = {'status': 'pending', 'tables': [], 'missing_ocr_tool': exc.tool, 'issues': [str(exc)]}
+                if previous and previous.get('file_url'):
+                    parsed['file_url'] = previous['file_url']
+                elif cache_file:
                     _cache_file(parsed, content, manifest, cache_file)
             cached = {'id': identity, 'source_id': digest(row.get('corp_id'), row.get('process_instance_id')),
                       'fingerprint': identity, 'status': parsed['status'], 'file_id': manifest.get('file_id'),
                       'file_name': manifest.get('file_name'), 'manifest': manifest, **parsed}
             # A pending archive is retried on later inventory, without pinning a negative cache.
-            if manifest.get('archive_status') == 'archived':
-                store.insert('document', {k: cached[k] for k in ('id','source_id','fingerprint','status')} | {'data': dumps(cached)})
-        elif cache_file and not cached.get('file_url') and manifest.get('archive_status') == 'archived':
+            if archived:
+                save = store.put if previous else store.insert
+                save('document', {k: cached[k] for k in ('id','source_id','fingerprint','status')} | {'data': dumps(cached)})
+        elif cache_file and not cached.get('file_url') and archived:
             cached = deepcopy(cached)
             _cache_file(cached, reader(manifest), manifest, cache_file)
             store.put('document', {k: cached[k] for k in ('id','source_id','fingerprint','status')} | {'data': dumps(cached)})
