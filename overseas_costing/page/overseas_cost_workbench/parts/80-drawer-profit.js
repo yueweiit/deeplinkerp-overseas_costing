@@ -25,14 +25,15 @@
   }
 
   async loadAllWorkbenchBatchesForExport() {
+    const query = this.displayedWorkbenchQuery;
+    if (!query) return [];
     const pageLength = 100;
     const batches = [];
     let page = 1;
     let total = Number(this.workbenchTotal || 0);
     do {
       const result = await this.call("overseas_costing.api.workbench.get_batches", {
-        filters_json: JSON.stringify(this.workbenchFilters()),
-        task: this.viewState.task,
+        ...query,
         page,
         page_length: pageLength,
       });

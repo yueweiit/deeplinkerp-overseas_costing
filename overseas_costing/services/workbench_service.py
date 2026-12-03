@@ -650,26 +650,47 @@ def _load_review_readiness(batches: list[dict]) -> dict[str, dict]:
     return result
 
 
-def _classified_batches(filters: dict | None = None) -> list[dict]:
+def _filter_successful_push_dates(batches: list[dict], filters: dict) -> list[dict]:
+    start = batch_service._date_filter_boundary(filters.get("start_date"))[:10]
+    end = batch_service._date_filter_boundary(filters.get("end_date"))[:10]
+    if not (start or end):
+        return batches
+    result = []
+    for row in batches:
+        if str(row.get("writeback_status") or "").strip().lower() == "success":
+            day = str(row.get("writeback_time") or "")[:10]
+            if not day or (start and day < start) or (end and day > end):
+                continue
+        result.append(row)
+    return result
+
+
+def _classified_batches(filters: dict | None = None, *, workbench_task: str | None = None) -> list[dict]:
     filters = dict(filters or {})
     query = dict(filters)
+    if workbench_task is not None:
+        # Workbench dates refer to ERP success. The repair command uses source dates.
+        query.pop("start_date", None)
+        query.pop("end_date", None)
+        query["include_history"] = 1
     # 分类和异常统计必须基于完整结果集，不能在 2000 条时静默截断。
     query["candidate_limit"] = 0
     batches = batch_service.get_batch_list(query).get("items") or []
+    if workbench_task == "erp":
+        batches = _filter_successful_push_dates(batches, filters)
     batches = [
         row
         for row in batches
-        if not (
+        if _matches_workbench_filters(row, filters) and not (
             (row.get("source_status") or {}).get("invalid_business")
             and (row.get("source_status") or {}).get("invalid_business_scope") == "source_approval"
         )
     ]
     readiness = _load_review_readiness(batches)
-    classified = [
+    return [
         {**row, **readiness[row["name"]]}
         for row in batches
     ]
-    return [row for row in classified if _matches_workbench_filters(row, filters)]
 
 
 def get_workbench_batches(
@@ -679,7 +700,8 @@ def get_workbench_batches(
     page_length=30,
 ) -> dict:
     filters = dict(filters or {})
-    classified = filter_batches_for_task(_classified_batches(filters), task, filters.get("review_status") or "pending")
+    rows = _classified_batches(filters, workbench_task=task)
+    classified = filter_batches_for_task(rows, task, filters.get("review_status") or "pending")
     if task == "pending" and filters.get("issue"):
         classified = [row for row in classified if filters["issue"] in row["issue_codes"]]
     if task == "cost" and filters.get("review_warning") in {"estimated", "evidence_missing"}:
@@ -688,6 +710,8 @@ def get_workbench_batches(
     if task == "erp":
         classified = [{**row, "primary_action": "erp_retry"}
                       if "fail" in str(row.get("writeback_status") or "").lower() else row for row in classified]
+        if str(filters.get("erp_status") or "").strip().lower() == "success":
+            classified.sort(key=lambda row: str(row.get("writeback_time") or ""), reverse=True)
     page, page_length = normalize_page(page, page_length)
     offset = (page - 1) * page_length
     return {
@@ -703,7 +727,7 @@ def get_workbench_summary(filters: dict | None = None, task: str = "pending") ->
     filters = dict(filters or {})
     # Cards summarize the base population, not the currently selected card.
     base_filters = {key: value for key, value in filters.items() if key not in {"issue", "review_status", "review_warning"}}
-    rows = _classified_batches(base_filters)
+    rows = _classified_batches(base_filters, workbench_task=task)
     counts = dict.fromkeys(ISSUE_ORDER, 0)
     for row in filter_batches_for_task(rows, "pending"):
         for code in row["issue_codes"]:

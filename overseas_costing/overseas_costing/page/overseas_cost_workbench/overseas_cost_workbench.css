@@ -3821,9 +3821,15 @@ body.ocw-workspace-sidebar-collapsed .body-sidebar-container {
 
 .ocw-search-row {
   display: grid;
-  grid-template-columns: minmax(280px, 2fr) repeat(2, minmax(145px, 0.8fr)) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 10px;
   align-items: end;
+}
+
+@media (min-width: 981px) {
+  .ocw-search-row.has-push-dates {
+    grid-template-columns: minmax(0, 2fr) repeat(2, minmax(145px, 0.8fr)) auto auto;
+  }
 }
 
 .ocw-search-row label,

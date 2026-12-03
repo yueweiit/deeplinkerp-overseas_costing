@@ -6043,3 +6043,7 @@ Some workbook images have not been transcribed ({0} remaining).,Faltan imágenes
 Shared packing totals require a confirmed packing group.,Los totales compartidos requieren confirmar el grupo de embalaje.
 A workbook image could not be transcribed by OCR.,No se pudo transcribir una imagen del libro mediante OCR.
 "The original attachment is registered, but DingTalk could not archive it. An administrator must check the original submitter and file access, or restore the original from the approval page. No repeat approval submission is needed.","El archivo original está registrado, pero DingTalk no pudo archivarlo. Un administrador debe revisar al solicitante original y el acceso al archivo, o recuperar el original desde la aprobación. No es necesario volver a enviar la aprobación."
+处理待推送批次，查询推送记录,Gestionar lotes pendientes y consultar los envíos al ERP
+成功推送日期（从）,Envíos correctos desde
+成功推送日期（至）,Envíos correctos hasta
+ERP 推送时间,Fecha de envío al ERP

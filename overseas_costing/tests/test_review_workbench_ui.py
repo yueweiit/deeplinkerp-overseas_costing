@@ -339,6 +339,28 @@ console.log(JSON.stringify({count:v.html['.ocw-result-copy'],body:v.html["[data-
     assert result['methods'] == ['overseas_costing.api.workbench.get_batches']
 
 
+def test_multipage_export_uses_displayed_scope_even_after_draft_filter_edits():
+    result = run_js("""
+const v=makeView('pending'), exportCalls=[];
+v.viewState.q='applied';v.filters.start_date='2026-08-01';
+v.resetBatchResultPreview=()=>{};v.renderWorkbenchLoading=()=>{};v.renderWorkbench=()=>{};
+v.call=async()=>({ok:true,items:[{name:'old'}],page:1,total:121});
+await v.loadBatches();
+v.viewState.q='unsaved';
+v.call=async(method,args)=>{
+ exportCalls.push({task:args.task,filters:JSON.parse(args.filters_json)});
+ v.viewState.task='erp';
+ return {ok:true,items:Array.from({length:args.page===1?100:21},(_,i)=>({name:args.page+'-'+i})),total:121};
+};
+const rows=await v.loadAllWorkbenchBatchesForExport();
+console.log(JSON.stringify({count:rows.length,exportCalls}));
+""")
+    assert result['count'] == 121
+    for request in result['exportCalls']:
+        assert request['task'] == 'pending' and request['filters']['keyword'] == 'applied'
+        assert 'start_date' not in request['filters']
+
+
 def test_review_filter_change_clears_warning_and_restarts_page():
     result=run_js("""
 const v=makeView();v.viewState.page=4;v.filters.review_warning='estimated';
@@ -355,7 +377,7 @@ console.log(JSON.stringify({page:v.viewState.page,filters:v.filters}));
     ('task', 'review_status'),
     [('pending', 'pending'), ('cost', 'pending'), ('cost', 'confirmed'), ('erp', 'pending')],
 )
-def test_all_workbench_lists_use_logistics_process_start_time_header(task, review_status):
+def test_workbench_time_column_matches_task(task, review_status):
     html=run_js(f"""
 global.window={{requestAnimationFrame:()=>{{}}}};
 const v=makeView({json.dumps(task)});v.batches=[];v.workbenchTotal=0;
@@ -363,7 +385,7 @@ v.filters.review_status={json.dumps(review_status)};
 v.renderWorkbenchBatchList();console.log(JSON.stringify(v.html));
 """)
     text=''.join(html.values())
-    assert '流程发起时间' in text
+    assert ('ERP 推送时间' if task == 'erp' else '流程发起时间') in text
     assert '更新时间' not in text
     assert '确认时间' not in text
 
@@ -429,7 +451,7 @@ console.log(JSON.stringify({renders,dirty:v.detailState.dirty,page:v.viewState.p
 def test_explicitly_cleared_date_boundaries_survive_url_reload_and_history(start, end):
     result=run_js(f"""
 const expected={{start_date:{json.dumps(start)},end_date:{json.dumps(end)}}};
-const url=OverseasCostWorkbenchState.buildWorkbenchUrl('/desk/x?task=cost&page=3',expected);
+const url=OverseasCostWorkbenchState.buildWorkbenchUrl('/desk/x?task=erp&erp_status=success&page=3',expected);
 const v=makeView();v.detailState={{batchName:'',requestId:0,skuRequestId:0,refreshRequestId:0}};
 global.window={{location:{{href:url}},history:{{state:{{}}}},scrollTo:()=>{{}}}};
 global.requestAnimationFrame=()=>{{}};
@@ -443,6 +465,55 @@ console.log(JSON.stringify({{url,parsed:OverseasCostWorkbenchState.parseWorkbenc
     assert result['requested']['start_date'] == start
     assert result['requested']['end_date'] == end
     assert result['page'] == 3
+
+
+@pytest.mark.parametrize(('task', 'status', 'has_dates'), [
+    ('pending', '', False), ('cost', '', False), ('erp', 'failed', False),
+    ('erp', 'pending', False), ('erp', 'not_started', False), ('erp', '', True),
+    ('erp', 'success', True),
+])
+def test_push_dates_are_only_visible_and_sent_for_erp_history(task, status, has_dates):
+    result = run_js(f"""
+const v=makeView({json.dumps(task)});
+Object.assign(v.filters,{{erp_status:{json.dumps(status)}, start_date:'2026-08-01', end_date:'2026-12-03'}});
+v.renderWorkbenchSearch();
+let params; v.replaceViewState=value=>{{params=value}};
+v.syncWorkbenchFiltersToUrl();
+console.log(JSON.stringify({{search:v.html["[data-area='search-panel']"], query:v.workbenchFilters(), params}}));
+""")
+    assert ('data-workbench-filter="start_date"' in result['search']) is has_dates
+    assert ('data-workbench-filter="end_date"' in result['search']) is has_dates
+    assert ('start_date' in result['query']) is has_dates
+    assert ('end_date' in result['query']) is has_dates
+    assert result['params']['start_date'] == ('2026-08-01' if has_dates else None)
+    assert result['params']['end_date'] == ('2026-12-03' if has_dates else None)
+
+
+def test_erp_queue_shows_successful_push_time_and_omits_failed_attempt_time():
+    result = run_js("""
+const v=makeView('erp');
+const batch={name:'B',source_created_at:'2025-01-01 09:00',writeback_time:'2026-12-03 11:00'};
+console.log(JSON.stringify(['Success','Failed'].map(status=>v.renderWorkbenchBatchRow({...batch,writeback_status:status}))));
+""")
+    assert '2026-12-03 11:00' in result[0]
+    assert '2026-12-03 11:00' not in result[1]
+    assert '2025-01-01 09:00' not in ''.join(result)
+
+
+def test_legacy_pending_bookmark_removes_dates_but_keeps_keyword_and_page():
+    result = run_js("""
+const url=new URL('https://erp.example/desk/x?task=pending&q=SKU&page=2&start_date=1990-01-01&end_date=1990-01-02');
+global.window={location:url, history:{state:{},replaceState(_state,_title,path){url.href=new URL(path,url).href}}};
+const v=makeView('pending');v.viewState=OverseasCostWorkbenchState.parseWorkbenchState(url.href);
+v.filters.start_date=v.viewState.startDate;v.filters.end_date=v.viewState.endDate;
+v.resetBatchResultPreview=()=>{};v.renderWorkbenchLoading=()=>{};v.renderWorkbench=()=>{};
+let args;v.call=async(_method,a)=>{args=a;return {ok:true,total:121,page:2,items:[]}};
+await v.loadBatches();
+console.log(JSON.stringify({url:url.search, filters:JSON.parse(args.filters_json),page:args.page}));
+""")
+    assert result['url'] == '?task=pending&q=SKU&page=2'
+    assert result['filters']['keyword'] == 'SKU' and 'start_date' not in result['filters']
+    assert result['page'] == 2
 
 
 def test_successful_list_recalculation_refreshes_batch_membership_and_total():

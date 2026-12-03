@@ -5757,3 +5757,7 @@ RMB 兑 MXN 汇率必须大于零。,The RMB to MXN rate must be greater than ze
 当前费用或装箱来源已采用、失效或不可核对，保留现有费用。,The source is selected invalid or unverified. Keep existing fees.
 仅补齐缺失费用，保留已有记录及其金额、范围和停用状态。,Fill missing fees only. Keep existing amounts scopes and disabled states.
 归并货值缺少一致、有效的来源依据，请保留原行核对。,The combined goods value lacks consistent source evidence. Keep the original rows for review.
+处理待推送批次，查询推送记录,Manage pending batches and view ERP delivery history
+成功推送日期（从）,Successfully sent from
+成功推送日期（至）,Successfully sent through
+ERP 推送时间,Sent to ERP at

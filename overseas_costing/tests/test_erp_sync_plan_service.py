@@ -4,6 +4,33 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.mark.parametrize(("previous", "receipt", "expected"), [
+    ("2026-08-01 23:59:59", "2026-08-01 23:59:50", "2026-08-01 23:59:59"),
+    (None, "2026-08-01 23:59:50", "2026-08-01 23:59:50"),
+    (None, None, None),
+])
+def test_replaying_delivered_requests_does_not_move_the_batch_to_a_new_push_date(monkeypatch, previous, receipt, expected):
+    saved = {}
+
+    def get_value(doctype, filters, field, **kwargs):
+        if doctype == "Overseas Cost Batch":
+            assert filters == {"name": "B1", "writeback_status": "Success"} and field == "writeback_time"
+            return previous
+        assert doctype == "Overseas Cost ERP Sync Request" and field == "finished_at"
+        assert filters == {"batch": "B1", "name": ["in", ["R1"]], "status": "SUCCESS"}
+        assert kwargs["order_by"] == "finished_at desc"
+        return receipt
+
+    db = SimpleNamespace(get_value=get_value, set_value=lambda dt, n, v, **kw: saved.update(v), commit=lambda: None)
+    monkeypatch.setattr(plans, "frappe", SimpleNamespace(db=db, utils=SimpleNamespace(now_datetime=lambda: "2026-12-04 09:00:00")))
+    monkeypatch.setattr(plans.batch_service, "_insert_batch_audit_log", lambda **kw: None)
+    execution = {"ok": True, "success_count": 0, "skipped_count": 1,
+                 "results": [{"name": "R1", "status": "SUCCESS", "action": "SKIP"}]}
+    plans._record_execution_summary({"batch_name": "B1", "version_name": "V1"}, execution)
+    assert saved["writeback_status"] == "Success"
+    assert saved["writeback_time"] == expected
+
+
 def test_preview_site_sync_plan_blocks_before_reading_routes_when_batch_is_not_confirmed(monkeypatch) -> None:
     monkeypatch.setattr(
         plans.batch_service,
