@@ -180,6 +180,77 @@ def test_workbench_erp_status_filter_covers_not_started() -> None:
     assert matched("success") == ["S"]
 
 
+@pytest.fixture
+def dated_workbench(monkeypatch):
+    from datetime import datetime
+
+    queries = []
+    sources = [
+        ("TODO", "2025-03-01", "Not Started", None, "processing"),
+        ("REVIEW", "2025-03-02", "Not Started", None, "ready"),
+        ("QUEUE", "2025-03-03", "Pending", None, "confirmed"),
+        ("FAIL", "2025-03-04", "Failed", "2025-04-01", "confirmed"),
+        ("LAST", "2025-03-05", "Success", datetime(2026, 12, 3, 23, 59, 59, 999999), "confirmed"),
+        ("FIRST", "2025-03-06", "Success", "2026-08-01 00:00:00", "confirmed"),
+        ("OUTSIDE", "2026-09-01", "Success", "2026-12-04 00:00:00", "confirmed"),
+        ("UNKNOWN", "2026-09-01", "Success", None, "confirmed"),
+    ]
+    rows = [dict(name=name, source_created_at=created, writeback_status=status, writeback_time=pushed,
+                 confirm_status="Confirmed" if state == "confirmed" else "Pending")
+            for name, created, status, pushed, state in sources]
+    readiness = {name: dict(review_state=state, cost_review_started=state == "ready", issue_codes=["purchase"]
+                            if state == "processing" else [], review_warnings=[])
+                 for name, _, _, _, state in sources}
+
+    def get_batch_list(filters):
+        queries.append(filters)
+        return {"items": rows}
+
+    monkeypatch.setattr(batch_service, "get_batch_list", get_batch_list)
+    monkeypatch.setattr(workbench_service, "_load_review_readiness", lambda batches: readiness)
+    return queries
+
+
+@pytest.mark.parametrize(("task", "status", "expected"), [
+    ("pending", "", {"TODO"}),
+    ("cost", "", {"REVIEW"}),
+    ("erp", "", {"QUEUE", "FAIL", "FIRST", "LAST"}),
+    ("erp", "pending", {"QUEUE"}),
+    ("erp", "failed", {"FAIL"}),
+    ("erp", "success", {"FIRST", "LAST"}),
+])
+def test_workbench_period_only_filters_successful_pushes(dated_workbench, task, status, expected):
+    filters = dict(start_date="2026-08-01", end_date="2026-12-03", erp_status=status, include_history=0)
+    result = workbench_service.get_workbench_batches(filters, task=task)
+    assert {row["name"] for row in result["items"]} == expected
+    assert result["total"] == len(expected)
+    summary = workbench_service.get_workbench_summary(filters, task=task)
+    if task == "pending":
+        assert summary["counts"]["purchase"] == 1
+    if task == "erp" and status == "success":
+        assert summary["review_counts"]["confirmed"] == 2
+    for query in dated_workbench:
+        assert query.get("include_history") == 1
+        assert "start_date" not in query and "end_date" not in query
+    assert filters["include_history"] == 0
+
+
+@pytest.mark.parametrize(("bounds", "expected"), [
+    ({}, {"FIRST", "LAST", "OUTSIDE", "UNKNOWN"}),
+    ({"start_date": "2026-12-03"}, {"LAST", "OUTSIDE"}),
+    ({"end_date": "2026-08-01"}, {"FIRST"}),
+])
+def test_erp_push_period_allows_open_bounds_and_undated_success_only_without_dates(dated_workbench, bounds, expected):
+    result = workbench_service.get_workbench_batches({"erp_status": "success", **bounds}, task="erp")
+    assert {row["name"] for row in result["items"]} == expected
+
+
+def test_explicit_repair_scope_keeps_source_dates(dated_workbench):
+    workbench_service._classified_batches({"start_date": "2026-08-01", "end_date": "2026-12-03"})
+    assert dated_workbench[0]["start_date"] == "2026-08-01"
+    assert dated_workbench[0]["end_date"] == "2026-12-03"
+
+
 def test_stale_saved_trial_stays_in_cost_review_not_pending() -> None:
     row = {
         "name": "SAVED-STALE",

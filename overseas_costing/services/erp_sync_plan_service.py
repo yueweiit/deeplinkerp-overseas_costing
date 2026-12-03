@@ -371,6 +371,30 @@ def _insert_plan_audit_log(plan: dict, saved: dict) -> None:
     )
 
 
+def _execution_writeback_time(batch_name, status, execution):
+    if status != "Success" or execution.get("success_count"):
+        return frappe.utils.now_datetime()
+
+    # A replay reused delivered requests. Keep the original batch completion time.
+    previous = frappe.db.get_value(
+        "Overseas Cost Batch", {"name": batch_name, "writeback_status": "Success"}, "writeback_time"
+    )
+    if previous:
+        return previous
+    results = execution.get("results") or []
+    if not results or any(row.get("status") != "SUCCESS" or not row.get("name") for row in results):
+        return None
+    names = sorted({row["name"] for row in results})
+    receipts = frappe.get_all(
+        "Overseas Cost ERP Sync Request",
+        filters={"batch": batch_name, "name": ["in", names], "status": "SUCCESS"},
+        fields=["name", "finished_at"], limit_page_length=0,
+    )
+    if len(receipts) != len(names) or any(not row.get("finished_at") for row in receipts):
+        return None
+    return max(row["finished_at"] for row in receipts)
+
+
 def _record_execution_summary(
     plan: dict,
     execution: dict,
@@ -382,7 +406,7 @@ def _record_execution_summary(
     message = message or _execution_message(execution)
     values = {
         "writeback_status": status,
-        "writeback_time": frappe.utils.now_datetime(),
+        "writeback_time": _execution_writeback_time(plan["batch_name"], status, execution),
         "writeback_message": message,
     }
     frappe.db.set_value("Overseas Cost Batch", plan["batch_name"], values, update_modified=True)

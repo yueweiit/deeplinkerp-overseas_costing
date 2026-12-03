@@ -134,11 +134,13 @@
       $button.attr("aria-expanded", String(willOpen));
     });
     this.$root.on("click", "[data-action='set-task']", (event) => {
-      this.viewState.task = $(event.currentTarget).attr("data-task") || "pending";
+      const task = $(event.currentTarget).attr("data-task") || "pending";
+      if (task !== this.viewState.task) this.filters.erp_status = "";
+      this.viewState.task = task;
       this.filters.issue = "";
       this.filters.review_warning = "";
       this.viewState.page = 1;
-      this.replaceViewState({ task: this.viewState.task, issue: "", review_warning: "", page: 1 });
+      this.syncWorkbenchFiltersToUrl();
       this.loadBatches();
     });
     this.$root.on("input", "[data-workbench-filter='q']", (event) => {
@@ -152,6 +154,7 @@
       if (field === "q") return;
       if (field === "review_status") return this.setReviewFilter($(event.currentTarget).val());
       this.filters[field] = $(event.currentTarget).val() || "";
+      if (field === "erp_status") return this.applyFilters();
     });
     this.$root.on("click", "[data-action='workbench-page']", (event) => {
       this.viewState.page = Math.max(1, Number($(event.currentTarget).attr("data-page") || 1));
@@ -345,14 +348,20 @@
     this.viewState = OverseasCostWorkbenchState.parseWorkbenchState(window.location.href);
   }
 
+  showsPushDates() {
+    return this.viewState.task === "erp" && ["", "success"].includes(this.filters.erp_status || "");
+  }
+
   workbenchFilters() {
     return {
       keyword: this.viewState.q || "",
       issue: this.filters.issue || "",
       business_type: this.filters.business_type || "",
       subsidiary_code: this.filters.subsidiary_code || "",
-      start_date: this.filters.start_date || "",
-      end_date: this.filters.end_date || "",
+      ...(this.showsPushDates() ? {
+        start_date: this.filters.start_date || "",
+        end_date: this.filters.end_date || "",
+      } : {}),
       erp_status: this.filters.erp_status || "",
       calculation_status: this.filters.calculation_status || "",
       review_status: this.filters.review_status || "pending",
@@ -362,13 +371,15 @@
   }
 
   syncWorkbenchFiltersToUrl() {
+    const includeDates = this.showsPushDates();
     this.replaceViewState({
+      task: this.viewState.task,
       q: this.viewState.q || "",
       issue: this.filters.issue || "",
       business_type: this.filters.business_type || "",
       subsidiary_code: this.filters.subsidiary_code || "",
-      start_date: this.filters.start_date || "",
-      end_date: this.filters.end_date || "",
+      start_date: includeDates ? this.filters.start_date || "" : null,
+      end_date: includeDates ? this.filters.end_date || "" : null,
       erp_status: this.filters.erp_status || "",
       review_status: this.filters.review_status || "pending",
       review_warning: this.filters.review_warning || "",
@@ -413,8 +424,11 @@
 
   async loadBatches() {
     const requestId = this._workbenchRequestId = (this._workbenchRequestId || 0) + 1;
-    const task = this.viewState.task;
-    const filtersJson = JSON.stringify(this.workbenchFilters());
+    if (this.viewState.hasDateRange && !this.showsPushDates()) {
+      this.replaceViewState({ start_date: null, end_date: null });
+    }
+    const query = { task: this.viewState.task, filters_json: JSON.stringify(this.workbenchFilters()) };
+    this.displayedWorkbenchQuery = null;
     this.batches = [];
     this.visibleBatches = [];
     this.workbenchTotal = 0;
@@ -422,13 +436,13 @@
     this.renderWorkbenchLoading();
     try {
       const list = await this.call("overseas_costing.api.workbench.get_batches", {
-        filters_json: filtersJson,
-        task,
+        ...query,
         page: this.viewState.page,
         page_length: 30,
       });
       if (requestId !== this._workbenchRequestId) return;
       if (!list.ok) throw new Error(list.message || "工作台批次加载失败");
+      this.displayedWorkbenchQuery = query;
       this.batches = list.items || [];
       this.visibleBatches = this.batches.slice();
       this.workbenchTotal = Number(list.total || 0);
@@ -445,6 +459,8 @@
 
   renderWorkbenchLoading() {
     if (!this.$root) return;
+    this.renderTaskTabs();
+    this.renderWorkbenchSearch();
     this.$root.find(".ocw-result-copy").html("");
     this.$root.find("[data-area='batch-list']").html(`
       <div class="ocw-state-panel"><span class="ocw-spinner"></span><strong>${ocTranslate("正在加载工作台")}</strong></div>
@@ -472,7 +488,7 @@
     const tasks = [
       { key: "pending", label: ocTranslate("待处理"), hint: ocTranslate("优先处理资料与计算异常") },
       { key: "cost", label: ocTranslate("成本核对"), hint: ocTranslate("核对当前已完成分摊的结果") },
-      { key: "erp", label: ocTranslate("ERP 队列"), hint: ocTranslate("处理待推送与失败记录") },
+      { key: "erp", label: ocTranslate("ERP 队列"), hint: ocTranslate("处理待推送批次，查询推送记录") },
     ];
     this.$root.find("[data-area='task-tabs']").html(
       tasks.map((task) => `
@@ -486,11 +502,12 @@
   renderWorkbenchSearch() {
     const businessOptions = this.businessTypeOptions.length ? this.businessTypeOptions : this.selectOptions.business_type;
     const entityOptions = this.businessEntityOptions || [];
+    const showDates = this.showsPushDates();
     this.$root.find("[data-area='search-panel']").html(`
-      <div class="ocw-search-row">
+      <div class="ocw-search-row${showDates ? " has-push-dates" : ""}">
         <label class="ocw-search-main"><span>${ocTranslate("查找批次或物料")}</span><input class="form-control" type="search" data-workbench-filter="q" value="${this.escape(this.viewState.q)}" placeholder="${ocTranslate('搜索批次号、运单号、物流单号或物料编码')}" /></label>
-        <label><span>${ocTranslate("开始日期")}</span><input class="form-control" type="date" data-workbench-filter="start_date" value="${this.escape(this.filters.start_date)}" /></label>
-        <label><span>${ocTranslate("结束日期")}</span><input class="form-control" type="date" data-workbench-filter="end_date" value="${this.escape(this.filters.end_date)}" /></label>
+        ${showDates ? `<label><span>${ocTranslate("成功推送日期（从）")}</span><input class="form-control" type="date" data-workbench-filter="start_date" value="${this.escape(this.filters.start_date)}" /></label>
+        <label><span>${ocTranslate("成功推送日期（至）")}</span><input class="form-control" type="date" data-workbench-filter="end_date" value="${this.escape(this.filters.end_date)}" /></label>` : ""}
         <button class="ocw-primary-btn" type="button" data-action="apply-filters">${ocTranslate("查询")}</button>
         <button class="ocw-outline-btn" type="button" data-action="clear-filters">${ocTranslate("重置")}</button>
       </div>
@@ -888,10 +905,10 @@
         <span>${isReview ? ocTranslate("暂估与待补凭证仅作提示；最终确认仍须通过校验") : ocTranslate("点击批次号查看详情，按下一步处理阻断项")}</span>
       </div>
       <div class="ocw-batch-grid ocw-batch-grid-head" aria-hidden="true">
-        <span></span><span>${ocTranslate("批次 / 物流单号")}</span><span>${ocTranslate("业务类型 / SKU")}</span><span>${isReview ? ocTranslate("核对状态") : ocTranslate("当前问题")}</span><span>${ocTranslate("本次发货货值")}</span><span>${ocTranslate("综合成本")}</span><span>${ocTranslate("流程发起时间")}</span><span>${ocTranslate("下一步")}</span>
+        <span></span><span>${ocTranslate("批次 / 物流单号")}</span><span>${ocTranslate("业务类型 / SKU")}</span><span>${isReview ? ocTranslate("核对状态") : ocTranslate("当前问题")}</span><span>${ocTranslate("本次发货货值")}</span><span>${ocTranslate("综合成本")}</span><span>${this.viewState.task === "erp" ? ocTranslate("ERP 推送时间") : ocTranslate("流程发起时间")}</span><span>${ocTranslate("下一步")}</span>
       </div>
       <div class="ocw-batch-grid-body">
-        ${rows || `<div class="ocw-state-panel"><strong>${ocTranslate("当前条件下没有{0}", [title])}</strong><span>${isReview && !isHistory ? ocTranslate("请先在待处理中补齐计算所需资料并完成试算；旧结果不会进入待核对。") : ocTranslate("可调整日期、清空筛选或切换任务视图。")}</span></div>`}
+        ${rows || `<div class="ocw-state-panel"><strong>${ocTranslate("当前条件下没有{0}", [title])}</strong>${isReview && !isHistory ? `<span>${ocTranslate("请先在待处理中补齐计算所需资料并完成试算；旧结果不会进入待核对。")}</span>` : ""}</div>`}
       </div>
       <div class="ocw-pagination">
         <button class="ocw-outline-btn" type="button" data-action="workbench-page" data-page="${this.viewState.page - 1}" ${this.viewState.page <= 1 ? "disabled" : ""}>${ocTranslate("上一页")}</button>
@@ -908,6 +925,7 @@
     const logisticsTitle = logistics.value ? `${logistics.label} ${logistics.value}` : ocTranslate("未填写物流单号");
     const logisticsDisplay = logistics.field === "customs_no" ? logisticsTitle : logistics.value || logisticsTitle;
     const remediationState = String(batch.remediation_state || "").toLowerCase();
+    const pushed = String(batch.writeback_status || "").trim().toLowerCase() === "success";
     let action;
     if (remediationState === "returned") {
       action = {action: "review_remediation", label: ocTranslate("待整改 {0}", [Number(batch.unresolved_count || batch.issue_count || 0)])};
@@ -918,7 +936,7 @@
     } else if (this.viewState.task === "erp") {
       action = {
         action: "erp_retry",
-        label: String(batch.writeback_status || "").toLowerCase().includes("success") ? ocTranslate("查看 ERP") : ocTranslate("处理 ERP"),
+        label: pushed ? ocTranslate("查看 ERP") : ocTranslate("处理 ERP"),
       };
     } else {
       action = {action: "supplement", label: ocTranslate("继续处理")};
@@ -935,6 +953,7 @@
       && Boolean(batch.calculated_at || hasSnapshotAmount || Number(totalCost) > 0);
     const shipmentGoodsValue = batch.shipment_goods_value_rmb;
     const hasShipmentGoodsValue = this.hasWorkbenchAmount(shipmentGoodsValue);
+    const displayTime = this.viewState.task === "erp" ? (pushed ? batch.writeback_time : null) : batch.source_created_at;
     const expanded = this.resultPreviewState?.batchName === batch.name;
     return `
       <div class="ocw-workbench-record ${expanded ? "is-expanded" : ""}" data-batch-name="${this.escape(batch.name)}">
@@ -950,7 +969,7 @@
           <div><strong class="ocw-issue is-${this.escape(batch.primary_issue)}">${this.escape(rowStatus)}</strong>${reviewTags}</div>
           <div><strong>${this.escape(hasShipmentGoodsValue ? this.formatMoney(shipmentGoodsValue) : ocTranslate("待补"))}</strong>${hasShipmentGoodsValue ? "<span>RMB</span>" : ""}</div>
           <div><strong>${this.escape(hasSavedResult ? this.formatMoney(totalCost) : ocTranslate("待试算"))}</strong>${hasSavedResult ? `<span>RMB${batch.result_is_current === false ? ocTranslate(" · 上次结果，待更新") : ""}</span>` : ""}</div>
-          <div><strong>${this.escape(this.formatDateTimeMinute(batch.source_created_at) || "—")}</strong><span>${this.escape(batch.review_state === "confirmed" ? ocTranslate("确认版本 {0}", [batch.reviewed_version || batch.current_version || "—"]) : batch.result_is_current === false ? ocTranslate("待重新试算") : ocTranslate(batch.status || ""))}</span></div>
+          <div><strong>${this.escape(this.formatDateTimeMinute(displayTime) || "—")}</strong><span>${this.escape(batch.review_state === "confirmed" ? ocTranslate("确认版本 {0}", [batch.reviewed_version || batch.current_version || "—"]) : batch.result_is_current === false ? ocTranslate("待重新试算") : ocTranslate(batch.status || ""))}</span></div>
           <div class="ocw-row-actions">
             <button class="ocw-primary-btn" type="button" data-action="workbench-primary" data-primary-action="${action.action}" data-batch-name="${this.escape(batch.name)}">${action.label}</button>
           </div>
