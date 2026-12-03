@@ -4,28 +4,31 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize(("previous", "receipt", "expected"), [
-    ("2026-08-01 23:59:59", "2026-08-01 23:59:50", "2026-08-01 23:59:59"),
-    (None, "2026-08-01 23:59:50", "2026-08-01 23:59:50"),
-    (None, None, None),
+@pytest.mark.parametrize(("previous", "times", "expected"), [
+    ("2026-08-01 23:59:59", {}, "2026-08-01 23:59:59"),
+    (None, {"R1": "2026-07-31 11:12:13", "R2": "2026-08-01 23:59:50"}, "2026-08-01 23:59:50"),
+    (None, {"R1": "2026-08-01 23:59:50", "R2": None}, None),
+    (None, {"R1": "2026-08-01 23:59:50"}, None),
 ])
-def test_replaying_delivered_requests_does_not_move_the_batch_to_a_new_push_date(monkeypatch, previous, receipt, expected):
+def test_replaying_delivered_requests_does_not_move_the_batch_to_a_new_push_date(monkeypatch, previous, times, expected):
     saved = {}
 
-    def get_value(doctype, filters, field, **kwargs):
-        if doctype == "Overseas Cost Batch":
-            assert filters == {"name": "B1", "writeback_status": "Success"} and field == "writeback_time"
-            return previous
-        assert doctype == "Overseas Cost ERP Sync Request" and field == "finished_at"
-        assert filters == {"batch": "B1", "name": ["in", ["R1"]], "status": "SUCCESS"}
-        assert kwargs["order_by"] == "finished_at desc"
-        return receipt
+    def get_value(doctype, filters, field):
+        assert doctype == "Overseas Cost Batch" and field == "writeback_time"
+        assert filters == {"name": "B1", "writeback_status": "Success"}
+        return previous
+
+    def get_receipts(doctype, *, filters, fields, limit_page_length):
+        assert doctype == "Overseas Cost ERP Sync Request" and fields == ["name", "finished_at"]
+        assert filters == {"batch": "B1", "name": ["in", ["R1", "R2"]], "status": "SUCCESS"}
+        assert limit_page_length == 0
+        return [{"name": name, "finished_at": stamp} for name, stamp in times.items()]
 
     db = SimpleNamespace(get_value=get_value, set_value=lambda dt, n, v, **kw: saved.update(v), commit=lambda: None)
-    monkeypatch.setattr(plans, "frappe", SimpleNamespace(db=db, utils=SimpleNamespace(now_datetime=lambda: "2026-12-04 09:00:00")))
+    monkeypatch.setattr(plans, "frappe", SimpleNamespace(db=db, get_all=get_receipts))
     monkeypatch.setattr(plans.batch_service, "_insert_batch_audit_log", lambda **kw: None)
-    execution = {"ok": True, "success_count": 0, "skipped_count": 1,
-                 "results": [{"name": "R1", "status": "SUCCESS", "action": "SKIP"}]}
+    execution = {"ok": True, "success_count": 0, "skipped_count": 2,
+                 "results": [{"name": name, "status": "SUCCESS", "action": "SKIP"} for name in ("R1", "R2")]}
     plans._record_execution_summary({"batch_name": "B1", "version_name": "V1"}, execution)
     assert saved["writeback_status"] == "Success"
     assert saved["writeback_time"] == expected

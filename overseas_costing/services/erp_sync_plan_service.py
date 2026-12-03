@@ -381,14 +381,18 @@ def _execution_writeback_time(batch_name, status, execution):
     )
     if previous:
         return previous
-    receipts = [row["name"] for row in execution.get("results", [])
-                if row.get("status") == "SUCCESS" and row.get("name")]
-    if receipts:
-        return frappe.db.get_value(
-            "Overseas Cost ERP Sync Request", {"batch": batch_name, "name": ["in", receipts], "status": "SUCCESS"},
-            "finished_at", order_by="finished_at desc",
-        )
-    return None
+    results = execution.get("results") or []
+    if not results or any(row.get("status") != "SUCCESS" or not row.get("name") for row in results):
+        return None
+    names = sorted({row["name"] for row in results})
+    receipts = frappe.get_all(
+        "Overseas Cost ERP Sync Request",
+        filters={"batch": batch_name, "name": ["in", names], "status": "SUCCESS"},
+        fields=["name", "finished_at"], limit_page_length=0,
+    )
+    if len(receipts) != len(names) or any(not row.get("finished_at") for row in receipts):
+        return None
+    return max(row["finished_at"] for row in receipts)
 
 
 def _record_execution_summary(
