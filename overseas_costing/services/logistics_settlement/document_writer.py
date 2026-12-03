@@ -296,13 +296,17 @@ def save_attachment(store, ledger, source, document, batch, version, reviews, re
     if current is None:
         current = ledger.create('attachment', values)
         register_file(current, document)
-        store.put('attachment_map', {'id': key, 'document_id': document['id'], 'version': version,
-                                    'attachment': current['name'], 'data': dumps({'source_id': source['id'], 'document': document})})
-        return True
-    changed = {key: value for key, value in values.items() if current.get(key) != value}
-    if changed:
-        ledger.put('attachment', current['name'], changed)
-    return bool(changed)
+    else:
+        changed = {key: value for key, value in values.items() if current.get(key) != value}
+        if changed:
+            ledger.put('attachment', current['name'], changed)
+        previous = mapped.get('document') or {}
+        if not previous.get('missing_ocr_tool') or previous == document:
+            return bool(changed)
+    # Retiring a recovered scan must use the evidence attached to this version.
+    store.put('attachment_map', {'id': key, 'document_id': document['id'], 'version': version,
+                                 'attachment': current['name'], 'data': dumps({'source_id': source['id'], 'document': document})})
+    return True
 
 
 def sync_logistics_documents(store, ledger, source, batch_name, actor, *, register_file=None):

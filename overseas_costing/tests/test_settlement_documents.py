@@ -1,5 +1,10 @@
 from io import BytesIO
 import hashlib
+import json
+from types import SimpleNamespace
+
+import pytest
+
 from overseas_costing.tests.test_logistics_settlement import store, source
 
 
@@ -87,3 +92,153 @@ def test_private_file_size_limit_keeps_parsed_source_and_records_cache_gap(store
     doc=result['settlement_documents'][0]
     assert doc['tables'] and not doc.get('file_url') and doc['cache_issues']
     assert store.count('document')==1
+
+
+@pytest.mark.parametrize(('file_name', 'missing_tool'), [
+    ('运费扫描件.png', 'tesseract'),
+    ('运费扫描件.pdf', 'pdftoppm'),
+])
+def test_logistics_draft_and_private_scan_survive_missing_ocr_and_recover_on_reconcile(
+    store, monkeypatch, tmp_path, file_name, missing_tool,
+):
+    from overseas_costing.services import attachment_parse_service
+    from overseas_costing.services.logistics_settlement import runtime
+    from overseas_costing.services.logistics_settlement.documents import enrich_raw
+    from overseas_costing.services.logistics_settlement.jobs import run_step, start_job
+    from overseas_costing.tests.test_settlement_runtime import attach_runtime
+    from overseas_costing.tests.test_settlement_writer import Ledger
+
+    monkeypatch.setenv('PATH', str(tmp_path))
+    monkeypatch.setattr(attachment_parse_service, 'extract_pdf_text_with_method', lambda **_: ('', 'pypdf'))
+    ledger = Ledger(store)
+    attach_runtime(monkeypatch, store, ledger)
+    monkeypatch.setattr(runtime, 'frappe', SimpleNamespace(conf={}))
+    content = b'original scanned attachment'
+    manifest = {'file_id': 'scan', 'file_name': file_name, 'archive_status': 'archived',
+                'bucket': 'private', 'object_key': 'source-object', 'content_quality': 'original',
+                'sha256': hashlib.sha256(content).hexdigest(), 'actual_size': len(content)}
+    row = {**source('L', 'logistics'), 'business_id': 'APP-1', 'archive_revision': 'v1', 'attachments': [manifest]}
+    reads, private_files, fetches = [], [], []
+
+    class Archive:
+        def page(self, **_):
+            return {'items': [row], 'next_cursor': None, 'has_more': False}
+
+        def inventory_page(self, **_):
+            ref = {key: row[key] for key in ('corp_id', 'process_instance_id', 'archive_revision')}
+            return {'items': [ref], 'next_cursor': None, 'has_more': False}
+
+        def get_sources(self, pairs):
+            fetches.append(pairs)
+            return [row]
+
+    def read(attachment):
+        assert attachment == manifest
+        reads.append(attachment['file_id'])
+        return content
+
+    def cache_file(data, name):
+        private_files.append((data, name))
+        return '/private/files/scan'
+
+    def run(mode):
+        job = start_job(store, mode=mode, actor='test')
+        for _ in range(8):
+            job = run_step(store, Archive(), job['id'], logistics_codes={'logistics'},
+                           prepare_source=lambda raw: enrich_raw(store, raw, reader=read, cache_file=cache_file,
+                                                                  defer_missing_ocr=True),
+                           apply_source=runtime.apply_source)
+            if job['status'] in {'completed', 'partial', 'failed'}:
+                break
+        assert job['status'] == 'completed'
+        return job
+
+    assert run('incremental')['processed_count'] == 1
+    saved = store.find('source')[0]
+    doc = saved['documents'][0]
+    assert doc['status'] == 'pending' and missing_tool in ' '.join(doc['issues'])
+    assert doc['manifest'] == manifest and doc['file_url'] == '/private/files/scan'
+    assert not doc['tables'] and not saved['fees']
+    draft = ledger.rows('batch')[0]
+    assert draft['status'] == 'Draft' and len(ledger.rows('version')) == 1
+    attachment = ledger.rows('attachment')[0]
+    assert attachment['file_url'] == doc['file_url'] and attachment['parse_status'] == 'Queued'
+    assert run('reconcile')['unchanged_count'] == 1
+    assert not fetches and len(reads) == 1
+
+    for name, body in [('pdftoppm', 'printf image > "$5-1.png"'),
+                       ('tesseract', 'printf "FREIGHT QUOTE 12345 USD"')]:
+        executable = tmp_path / name
+        executable.write_text('#!/bin/sh\n' + body + '\n')
+        executable.chmod(0o755)
+    assert run('reconcile')['processed_count'] == 1
+    refreshed = store.get('source', saved['id'])
+    doc = refreshed['documents'][0]
+    assert doc['id'] == saved['documents'][0]['id'] and doc['file_url'] == '/private/files/scan'
+    assert doc['status'] == 'review' and doc['preview']['text_excerpt']
+    assert missing_tool not in ' '.join(doc['issues']) and not refreshed['fees'] and not ledger.rows('rule')
+    assert store.count('document') == store.count('batch_map') == store.count('attachment_map') == 1
+    assert store.find('attachment_map')[0]['document'] == doc
+    assert len(ledger.rows('batch')) == len(ledger.rows('version')) == len(ledger.rows('attachment')) == 1
+    updated = ledger.get('attachment', attachment['name'])
+    assert updated['parse_status'] == 'Draft'
+    assert json.loads(updated['parse_result_json'])['settlement_document']['status'] == 'review'
+    assert run('reconcile')['unchanged_count'] == 1
+    assert len(reads) == 2 and fetches == [[('C', 'L')]] and private_files == [(content, file_name)]
+
+
+@pytest.mark.parametrize('failure', ['download', 'persist', 'recognition'])
+def test_other_scan_failures_still_fail_the_load(store, monkeypatch, tmp_path, failure):
+    from overseas_costing.services.logistics_settlement.documents import enrich_raw
+
+    monkeypatch.setenv('PATH', str(tmp_path))
+    if failure == 'recognition':
+        tool = tmp_path / 'tesseract'
+        tool.write_text('#!/bin/sh\nexit 2\n')
+        tool.chmod(0o755)
+    row = {**source('L', 'logistics'), 'attachments': [
+        {'file_id': 'scan', 'file_name': 'scan.png', 'archive_status': 'archived', 'sha256': 'scan-hash'}]}
+
+    def read(_):
+        if failure == 'download':
+            raise RuntimeError('archive integrity check failed')
+        return b'scan'
+
+    def cache_file(*_):
+        raise PermissionError('private file denied')
+
+    expected = {'download': 'archive integrity', 'persist': 'private file denied', 'recognition': 'OCR 处理失败'}
+    with pytest.raises((RuntimeError, PermissionError), match=expected[failure]):
+        enrich_raw(store, row, reader=read, cache_file=cache_file, defer_missing_ocr=True)
+    assert store.count('document') == 0
+
+
+@pytest.mark.parametrize(('process_code', 'include_unclassified', 'expected'), [
+    ('official-logistics', False, 'pending'),
+    ('expense', False, 'failed'),
+    ('lookalike', True, 'failed'),
+])
+def test_prepare_source_defers_missing_ocr_only_for_configured_logistics(
+    store, monkeypatch, tmp_path, process_code, include_unclassified, expected,
+):
+    from overseas_costing.integrations.dingtalk_approval_source import MinioArchiveClient
+    from overseas_costing.services import import_service
+    from overseas_costing.services.logistics_settlement import runtime
+
+    monkeypatch.setenv('PATH', str(tmp_path))
+    monkeypatch.setattr(runtime, 'logistics_codes', lambda: {'official-logistics'})
+    monkeypatch.setattr(runtime.Store, 'frappe', lambda: store)
+    monkeypatch.setattr(import_service, '_get_minio_archive_client', lambda: SimpleNamespace(client=object()))
+    monkeypatch.setattr(MinioArchiveClient, 'download', lambda self, manifest: (b'original', {}))
+    file = SimpleNamespace(insert=lambda **_: SimpleNamespace(file_url='/private/files/scan'))
+    monkeypatch.setattr(runtime, 'frappe', SimpleNamespace(get_doc=lambda _: file))
+    raw = source('L', process_code, text='国际物流')
+    raw['attachments'] = [{'file_id': 'scan', 'file_name': '国际物流.png', 'archive_status': 'archived',
+                           'bucket': 'private', 'object_key': 'original', 'sha256': 'hash'}]
+    if expected == 'pending':
+        result = runtime.prepare_source(raw, include_unclassified=include_unclassified)
+        assert result['settlement_documents'][0]['status'] == expected
+    else:
+        with pytest.raises(RuntimeError, match='tesseract'):
+            runtime.prepare_source(raw, include_unclassified=include_unclassified)
+        assert not store.count('document')

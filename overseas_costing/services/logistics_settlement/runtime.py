@@ -764,6 +764,7 @@ def ensure_batch(db, source):
         from overseas_costing.scripts.import_oa_logistics import summarize_approval, build_batch_values_from_approval
         payload = dict(source['raw'], processInstanceId=source['instance'], corpId=source['corp'], status=source['status'])
         summary = summarize_approval(payload)
+        summary.update(source.get('archive_approval_times') or {})
         values = build_batch_values_from_approval(summary)
         values.update(source_corp_id=source['corp'], source_instance_id=source['instance'], source_type='oa_logistics', status='Draft', confirm_status='Pending')
         values['batch_no'] = values.get('batch_no') or source['approval_no'] or source['instance']
@@ -1010,7 +1011,8 @@ def prepare_source(raw, *, include_unclassified=False):
     from overseas_costing.services.import_service import _get_minio_archive_client
     from overseas_costing.integrations.dingtalk_approval_source import MinioArchiveClient
     from pathlib import Path
-    if not include_unclassified and parse_source(raw, logistics_codes=logistics_codes())['kind'] == 'unclassified':
+    kind = parse_source(raw, logistics_codes=logistics_codes())['kind']
+    if not include_unclassified and kind == 'unclassified':
         return raw
     client = None
     def read(manifest):
@@ -1032,4 +1034,4 @@ def prepare_source(raw, *, include_unclassified=False):
             return _save_large_content_as_private_file(
                 file_name=Path(file_name).name, content=content, attached_to_name='',
             ).file_url
-    return enrich_raw(Store.frappe(), raw, reader=read, cache_file=cache_file)
+    return enrich_raw(Store.frappe(), raw, reader=read, cache_file=cache_file, defer_missing_ocr=kind == 'logistics')

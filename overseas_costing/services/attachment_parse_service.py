@@ -58,6 +58,12 @@ DOCX_WORD_NAMESPACE = "{http://schemas.openxmlformats.org/wordprocessingml/2006/
 MAX_AI_EXTRACTED_TEXT_CHARS = 80_000
 
 
+class OcrToolUnavailable(RuntimeError):
+    def __init__(self, tool: str):
+        self.tool = tool
+        super().__init__(f"当前环境缺少 {tool}，无法识别扫描附件。")
+
+
 def preview_source_document(
     *,
     source_name: str | None = None,
@@ -393,6 +399,8 @@ def _run_document_command(command: list[str], *, timeout: int = 60) -> str:
         )
     except FileNotFoundError as exc:
         tool = command[0] if command else "解析工具"
+        if tool in {"tesseract", "pdftoppm"}:
+            raise OcrToolUnavailable(tool) from exc
         raise RuntimeError(f"当前环境缺少 {tool}，无法识别扫描附件。") from exc
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "").strip()

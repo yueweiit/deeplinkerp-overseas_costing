@@ -658,8 +658,6 @@ class OverseasCostWorkbench {
     this.filters.review_status = this.viewState.reviewStatus;
     this.filters.review_warning = this.viewState.reviewWarning;
     this.workbenchTotal = 0;
-    this.exceptionCounts = {};
-    this.reviewCounts = {};
     this.resultPreviewState = {
       batchName: "",
       page: 1,
@@ -4547,28 +4545,23 @@ class OverseasCostWorkbench {
     const requestId = this._workbenchRequestId = (this._workbenchRequestId || 0) + 1;
     const task = this.viewState.task;
     const filtersJson = JSON.stringify(this.workbenchFilters());
+    this.batches = [];
+    this.visibleBatches = [];
+    this.workbenchTotal = 0;
     this.resetBatchResultPreview({ clearCache: true, render: false });
     this.renderWorkbenchLoading();
     try {
-      const [list, summary] = await Promise.all([
-        this.call("overseas_costing.api.workbench.get_batches", {
-          filters_json: filtersJson,
-          task,
-          page: this.viewState.page,
-          page_length: 30,
-        }),
-        this.call("overseas_costing.api.workbench.get_summary", {
-          filters_json: filtersJson,
-          task,
-        }),
-      ]);
+      const list = await this.call("overseas_costing.api.workbench.get_batches", {
+        filters_json: filtersJson,
+        task,
+        page: this.viewState.page,
+        page_length: 30,
+      });
       if (requestId !== this._workbenchRequestId) return;
       if (!list.ok) throw new Error(list.message || "工作台批次加载失败");
       this.batches = list.items || [];
       this.visibleBatches = this.batches.slice();
       this.workbenchTotal = Number(list.total || 0);
-      this.exceptionCounts = (summary && summary.counts) || {};
-      this.reviewCounts = (summary && summary.review_counts) || {};
       this.viewState.page = Number(list.page || this.viewState.page || 1);
       this.renderWorkbench();
       if (this.viewState.screen === "detail" && this.viewState.batch) {
@@ -4582,6 +4575,7 @@ class OverseasCostWorkbench {
 
   renderWorkbenchLoading() {
     if (!this.$root) return;
+    this.$root.find(".ocw-result-copy").html("");
     this.$root.find("[data-area='batch-list']").html(`
       <div class="ocw-state-panel"><span class="ocw-spinner"></span><strong>${ocTranslate("正在加载工作台")}</strong></div>
     `);

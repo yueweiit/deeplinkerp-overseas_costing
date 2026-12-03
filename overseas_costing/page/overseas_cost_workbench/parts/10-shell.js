@@ -79,8 +79,6 @@ class OverseasCostWorkbench {
     this.filters.review_status = this.viewState.reviewStatus;
     this.filters.review_warning = this.viewState.reviewWarning;
     this.workbenchTotal = 0;
-    this.exceptionCounts = {};
-    this.reviewCounts = {};
     this.resultPreviewState = {
       batchName: "",
       page: 1,
